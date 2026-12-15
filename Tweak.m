@@ -11,7 +11,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 
 static const int kVideoFps = 24;
-static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "callview", "call" };
+static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" };
 
 @interface ZalovREngine : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) AVAssetWriter *writer;
@@ -20,7 +20,7 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 @property (nonatomic, strong) AVAssetWriterInput *audioInput;
 @property (nonatomic, strong) AVCaptureSession *cap;
 @property (nonatomic, strong) AVCaptureAudioDataOutput *audioOut;
-@property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, strong) NSTimer *captureTimer;
 @property (nonatomic, strong) NSTimer *scanTimer;
 @property (nonatomic, strong) NSTimer *hudTimer;
 @property (nonatomic, weak)   UIView *captureView;
@@ -32,7 +32,6 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 @property (nonatomic, strong) dispatch_queue_t writerQueue;
 @property (nonatomic, strong) dispatch_queue_t capQueue;
 @property (nonatomic, strong) NSURL *outURL;
-@property (nonatomic, strong) NSURL *lastURL;
 @property (nonatomic, strong) NSDate *startedAt;
 @end
 
@@ -65,20 +64,18 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 
 - (NSArray<UIWindow *> *)allWindows {
     NSMutableArray *out = [NSMutableArray array];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSArray *wins = [UIApplication sharedApplication].windows;
-#pragma clang diagnostic pop
-    if ([wins count]) { [out addObjectsFromArray:wins]; }
-    for (UIWindow *w in [out firstObject].windowScene.windows) if (![out containsObject:w]) [out addObject:w];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in [(UIWindowScene *)scene windows]) if (![out containsObject:w]) [out addObject:w];
+    }
     return out;
 }
 
 - (BOOL)treeHasCall:(UIView *)v {
     for (UIView *c in v.subviews) {
         NSString *n = [NSStringFromClass([c class]) lowercaseString];
-        for (const char *h in kCallHints) {
-            if ([n containsString:[NSString stringWithUTF8String:h]]) return YES;
+        for (size_t i = 0; i < sizeof(kCallHints) / sizeof(kCallHints[0]); i++) {
+            if ([n containsString:[NSString stringWithUTF8String:kCallHints[i]]]) return YES;
         }
         if ([self treeHasCall:c]) return YES;
     }
@@ -151,15 +148,13 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
     int W = (int)(root.bounds.size.width), H = (int)(root.bounds.size.height);
     W = (W / 2) * 2; H = (H / 2) * 2; if (W < 320) W = 320; if (H < 320) H = 320;
 
-    NSError *e = nil;
-    self.lastURL = [self outputURL];
-    self.writer = [[AVAssetWriter alloc] initWithURL:self.lastURL fileType:AVFileTypeMPEG4 error:&e];
+    self.outURL = [self outputURL];
+    self.writer = [[AVAssetWriter alloc] initWithURL:self.outURL fileType:AVFileTypeMPEG4 error:NULL];
     if (!self.writer) return;
 
     NSDictionary *vs = @{
         (id)kCMAVVideoWidthKey: @((int)W),
         (id)kCMAVVideoHeightKey: @((int)H),
-        (id)kCMAVVideoCodecKey: @"avc1",
         (id)kCMAVVideoExpectedSourceFrameRateKey: @kVideoFps,
         (id)kCMAVVideoAverageBitRateKey: @12000000,
         (id)kCMAVVideoMaxKeyFrameInterval: @2,
@@ -192,9 +187,9 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 
     [self startAudio];
     self.frameIndex = 0; self.startedAt = [NSDate date];
-    self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick)];
-    self.link.preferredFrameRate = kVideoFps;
-    [[NSRunLoop mainRunLoop] addObserver:self.link forMode:NSRunLoopCommonModes];
+    self.captureTimer = [NSTimer timerWithTimeInterval:1.0/kVideoFps target:self
+                           selector:@selector(onTick) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.captureTimer forMode:NSRunLoopCommonModes];
     self.hudTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self
                       selector:@selector(onHudTick) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.hudTimer forMode:NSRunLoopCommonModes];
@@ -207,15 +202,15 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
     AVAudioSession *sess = [AVAudioSession sharedInstance];
     [sess setCategory:AVAudioSessionCategoryPlayAndRecord
                 mode:AVAudioSessionModeMeasurement
-             options:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    [sess setActive:YES error:nil];
+             options:AVAudioSessionCategoryOptionMixWithOthers error:NULL];
+    [sess setActive:YES error:NULL];
 
     self.cap = [[AVCaptureSession alloc] init];
     [self.cap beginConfiguration];
     [self.cap setSessionPreset:AVCaptureSessionPresetLow];
     AVCaptureDeviceInput *in = [[AVCaptureDeviceInput alloc]
                                 initWithDevice:[AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio]
-                                error:nil];
+                                error:NULL];
     if (in) [self.cap addInput:in];
     self.audioOut = [[AVCaptureAudioDataOutput alloc] init];
     if ([self.cap canAddOutput:self.audioOut]) {
@@ -254,7 +249,7 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
     int64_t ts = self.frameIndex++;
     CVPixelBufferRef keep = pb;
     dispatch_async(self.writerQueue, ^{
-        if (self.videoAdaptor && [self.videoAdaptor pixelBufferReadyForMoreVideoSamples])
+        if (self.videoAdaptor && [self.videoAdaptor hasRoomForMoreVideoSamples])
             [self.videoAdaptor appendPixelBuffer:keep withPresentationTime:CMTimeMake(ts, kVideoFps)];
         CVPixelBufferRelease(keep);
     });
@@ -271,7 +266,7 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
     if (!self.recording) return;
     self.recording = NO;
     [self.hudTimer invalidate];
-    [self.link invalidate];
+    [self.captureTimer invalidate];
     dispatch_async(self.capQueue, ^{
         [self.cap stopRunning];
         [self.cap removeOutput:self.audioOut];
@@ -280,11 +275,11 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
     dispatch_async(self.writerQueue, ^{
         [self.videoInput markAsFinished];
         [self.audioInput markAsFinished];
-        [self.writer finishWritingWithCompletionHandler:^(BOOL ok) {
+        [self.writer finishWritingWithCompletionHandler:^(void) {
+            BOOL ok = (self.writer.status == AVAssetWriterStatusCompleted);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self resetEngine];
-                self.badge.text = ok ? [@"Đã lưu: " stringByAppendingString:[self.lastURL lastPathComponent]] : @"Lỗi ghi";
-                self.lastURL = nil;
+                self.badge.text = ok ? [@"Đã lưu: " stringByAppendingString:[self.outURL lastPathComponent]] : @"Lỗi ghi";
                 self.outURL = nil;
             });
         }];
@@ -294,15 +289,14 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 
 - (void)resetEngine {
     self.writer = nil; self.videoInput = nil; self.videoAdaptor = nil;
-    self.audioInput = nil; self.cap = nil; self.audioOut = nil; self.link = nil;
+    self.audioInput = nil; self.cap = nil; self.audioOut = nil;
 }
 
 - (NSURL *)outputURL {
     NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ZalovR"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:NULL];
     NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyyMMdd_HHmmss";
-    self.lastURL = [NSURL fileURLWithPath:[d stringByAppendingPathComponent:[NSString stringWithFormat:@"ZalovR_%@.mp4", [f stringFromDate:[NSDate date]]]]];
-    return self.lastURL;
+    return [NSURL fileURLWithPath:[d stringByAppendingPathComponent:[NSString stringWithFormat:@"ZalovR_%@.mp4", [f stringFromDate:[NSDate date]]]]];
 }
 
 @end
@@ -310,6 +304,6 @@ static const char *kCallHints[] = { "videocall", "rtccall", "videocalling", "cal
 __attribute__((constructor))
 static void ZalovrEntry(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [ZalovREngine shared start];
+        [[ZalovREngine shared] start];
     });
 }
