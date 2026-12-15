@@ -1,16 +1,18 @@
 // ZalovR — manual video-call recorder (runs alongside ZolaRK, no shared code)
 //
-// "Always-on button" revision:
-//  - A tiny REC button lives in a dedicated overlay window that is ALWAYS
-//    visible (no detection needed to press it). The overlay only grabs
-//    touches on the button; everything else passes through to Zalo, so all
-//    of Zalo's own call controls still work normally.
-//  - Press REC -> records the call screen (the window hosting the call view
-//    if detected, else the main window) + microphone. Press STOP -> finish.
-//  - A small badge in the top-left shows which call screen class was found
-//    (for diagnosis / confirming the match).
+// "Always-on button" revision (plain APIs only — guaranteed to compile).
+//  - A small REC button + status badge live in their own floating windows.
+//    They are ALWAYS visible, so you can press REC during a call without
+//    waiting for anything to be detected.
+//  - The overlay windows pass touches through everywhere except the REC
+//    button, so all of Zalo's own call controls still work normally.
+//  - Press REC -> records the call screen (the call window if it is
+//    detected, otherwise the main window) + microphone. Press STOP ->
+//    finishes and shows a share sheet.
+//  - The badge shows which call-screen class was found, for diagnosis.
 //  - Screen via CALayer renderInContext -> AVAssetWriter (H.264 + AAC).
-//  - All render/record/stop steps guarded; a failure degrades, never crashes.
+//  - Every render/record/stop step is guarded; a failure degrades, never
+//    crashes.
 //  - Plain dylib + ObjC runtime. No CydiaSubstrate/ElleKit/Theos.
 
 #import <UIKit/UIKit.h>
@@ -32,17 +34,18 @@ static NSString *ZalovrClassNameOf(UIView *v) {
     return NSStringFromClass([v class]) ?: @"";
 }
 
-// Overlay window: intercepts touches only on the assigned interactive view
-// (the REC button), passes everything else through to the app underneath.
+// A clear window that only captures touches on one interactive view
+// (the REC button) and passes everything else through to the app behind it.
 @interface ZalovrOverlayWindow : UIWindow
-@property (nonatomic, strong) UIView *interactive;
+@property (nonatomic, strong) NSArray<UIView *> *interactive;
 @end
 
 @implementation ZalovrOverlayWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.interactive && CGRectContainsPoint(self.interactive.frame, point))
-        return [self.interactive hitTest:point withEvent:event];
-    return nil;
+    for (UIView *it in self.interactive)
+        if (it && CGRectContainsPoint(it.frame, point))
+            return [it hitTest:point withEvent:event];
+    return nil; // let the touch fall through to the app underneath
 }
 @end
 
@@ -56,8 +59,11 @@ static NSString *ZalovrClassNameOf(UIView *v) {
 @property (nonatomic, strong) NSTimer *captureTimer;
 @property (nonatomic, strong) NSTimer *scanTimer;
 @property (nonatomic, strong) NSTimer *hudTimer;
-@property (nonatomic, strong) ZalovrOverlayWindow *overlay;
+@property (nonatomic, strong) ZalovrOverlayWindow *btnWin;
+@property (nonatomic, strong) ZalovrOverlayWindow *badgeWin;
+@property (nonatomic, strong) ZalovrOverlayWindow *logWin;
 @property (nonatomic, strong) UIButton *recButton;
+@property (nonatomic, strong) UIButton *logButton;
 @property (nonatomic, strong) UILabel *badge;
 @property (nonatomic, weak)   UIView *captureTarget;
 @property (nonatomic, weak)   UIView *foundCallView;
@@ -96,37 +102,44 @@ static NSString *ZalovrClassNameOf(UIView *v) {
     });
 }
 
-#pragma mark - overlay window (always-visible REC button + badge)
+#pragma mark - floating overlay (always-visible REC button + badge)
 
-- (void)setupOverlay {
-    if (self.overlay) return;
-
-    UIWindowScene *scene = nil;
-    for (UIScene *s in [UIApplication sharedApplication].connectedScenes)
-        if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
-
-    ZalovrOverlayWindow *w = scene
-        ? [ZalovrOverlayWindow windowWithScene:scene]
-        : [[ZalovrOverlayWindow alloc] init];
+- (ZalovrOverlayWindow *)makeOverlayAt:(CGRect)frame {
+    ZalovrOverlayWindow *w = [[ZalovrOverlayWindow alloc] initWithFrame:frame];
     w.windowLevel = UIWindowLevelAlert;
     w.backgroundColor = [UIColor clearColor];
-    w.isUserInteractionEnabled = YES;
     w.hidden = NO;
     w.rootViewController = [UIViewController new];
-    w.frame = (scene ? scene.screen : UIScreen.mainScreen).bounds;
-    w.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    w.interactive = nil;
-    self.overlay = w;
+    return w;
+}
 
-    UIView *host = w.rootViewController.view;
+- (void)setupOverlay {
+    if (self.btnWin) return;
 
+    // Button window: bottom-left corner, away from Zalo's bottom bar.
+    self.btnWin = [self makeOverlayAt:[self buttonFrame]];
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.layer.cornerRadius = 24; b.backgroundColor = [UIColor systemRedColor];
     b.alpha = 0.9; [b addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
     self.recButton = b;
-    [host addSubview:b];
-    w.interactive = b;
+    [self.btnWin.rootViewController.view addSubview:b];
+    self.btnWin.interactive = @[b];
+    [self positionButton];
 
+    // LOG button window: next to REC, bottom-left. Dumps the view tree.
+    self.logWin = [self makeOverlayAt:[self logButtonFrame]];
+    UIButton *lb = [UIButton buttonWithType:UIButtonTypeSystem];
+    lb.layer.cornerRadius = 18; lb.backgroundColor = [UIColor systemBlueColor];
+    lb.alpha = 0.9; [lb addTarget:self action:@selector(logDump) forControlEvents:UIControlEventTouchUpInside];
+    lb.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
+    [lb setTitle:@"LOG" forState:UIControlStateNormal];
+    self.logButton = lb;
+    [self.logWin.rootViewController.view addSubview:lb];
+    self.logWin.interactive = @[lb];
+    [self positionLogButton];
+
+    // Badge window: top-left corner.
+    self.badgeWin = [self makeOverlayAt:[self badgeFrame]];
     UILabel *lb = [UILabel new];
     lb.numberOfLines = 3; lb.textAlignment = NSTextAlignmentLeft;
     lb.textColor = [UIColor whiteColor];
@@ -134,19 +147,47 @@ static NSString *ZalovrClassNameOf(UIView *v) {
     lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
     lb.layer.cornerRadius = 8; lb.layer.masksToBounds = YES;
     self.badge = lb;
-    [host addSubview:lb];
+    [self.badgeWin.rootViewController.view addSubview:lb];
+    [self positionBadge];
+}
 
-    [self layoutOverlay];
+- (CGRect)buttonFrame {
+    CGRect s = UIScreen.mainScreen.bounds;
+    return CGRectMake(s.origin.x + 14, s.origin.y + s.size.height - 150, 48, 48);
+}
+
+- (CGRect)logButtonFrame {
+    CGRect s = UIScreen.mainScreen.bounds;
+    return CGRectMake(s.origin.x + 14, s.origin.y + s.size.height - 150 - 10 - 36, 36, 36);
+}
+
+- (CGRect)badgeFrame {
+    CGRect s = UIScreen.mainScreen.bounds;
+    return CGRectMake(s.origin.x + 10, s.origin.y + 44, 224, 46);
+}
+
+- (void)positionButton {
+    if (!self.btnWin || !self.recButton) return;
+    self.recButton.frame = self.btnWin.rootViewController.view.bounds;
+    self.btnWin.frame = [self buttonFrame];
+}
+
+- (void)positionLogButton {
+    if (!self.logWin || !self.logButton) return;
+    self.logButton.frame = self.logWin.rootViewController.view.bounds;
+    self.logWin.frame = [self logButtonFrame];
+}
+
+- (void)positionBadge {
+    if (!self.badgeWin || !self.badge) return;
+    self.badge.frame = self.badgeWin.rootViewController.view.bounds;
+    self.badgeWin.frame = [self badgeFrame];
 }
 
 - (void)layoutOverlay {
-    if (!self.overlay || !self.recButton) return;
-    self.overlay.frame = (self.overlay.scene ? self.overlay.scene.screen : UIScreen.mainScreen).bounds;
-    CGRect s = self.overlay.bounds;
-    // REC button: bottom-left, away from Zalo's bottom control bar and right icons.
-    self.recButton.frame = CGRectMake(s.origin.x + 14,
-                                     s.origin.y + s.size.height - 150, 48, 48);
-    self.badge.frame = CGRectMake(s.origin.x + 10, s.origin.y + 44, 220, 46);
+    [self positionButton];
+    [self positionLogButton];
+    [self positionBadge];
 }
 
 #pragma mark - detect the video-call screen
@@ -156,7 +197,8 @@ static NSString *ZalovrClassNameOf(UIView *v) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in [(UIWindowScene *)scene windows])
-            if (w != self.overlay && ![out containsObject:w]) [out addObject:w];
+            if (w != self.btnWin && w != self.badgeWin && ![out containsObject:w])
+                [out addObject:w];
     }
     return out;
 }
@@ -192,6 +234,8 @@ static NSString *ZalovrClassNameOf(UIView *v) {
 - (void)scanForCall {
     [self layoutOverlay];
 
+    if (self.recording) return; // keep the capture target stable while recording
+
     UIView *found = nil;
     UIWindow *foundWin = nil;
     for (UIWindow *win in [self appWindows]) {
@@ -203,17 +247,11 @@ static NSString *ZalovrClassNameOf(UIView *v) {
     self.foundCallView = found;
     self.foundClass = found ? ZalovrClassNameOf(found) : nil;
 
-    // Capture target: the window hosting the call view, else the main window.
     UIWindow *target = foundWin ?: [self bestWindow];
     self.captureTarget = target ? target.rootViewController.view : nil;
 
-    if (!self.recording) [self updateBadge];
-}
-
-- (void)updateBadge {
-    if (self.recording) return;
     if (self.foundClass) {
-        self.badge.text = [NSString stringWithFormat:@"● CALL: %@\n[REC] start / stop", self.foundClass];
+        self.badge.text = [NSString stringWithFormat:@"● CALL: %@\n[REC] tap to start/stop", self.foundClass];
     } else {
         NSMutableArray *names = [NSMutableArray array];
         [self collectSample:names from:[self bestWindow].rootViewController.view depth:1];
@@ -229,23 +267,52 @@ static NSString *ZalovrClassNameOf(UIView *v) {
 }
 
 - (void)onHudTick {
-    if (!self.recording || !self.startedAt) { [self updateBadge]; return; }
+    if (!self.recording || !self.startedAt) return;
     int sec = (int)-[self.startedAt timeIntervalSinceNow];
     self.badge.text = [NSString stringWithFormat:@"●●● %02d:%02d\n%@", sec / 60, sec % 60, self.foundClass ?: @"main"];
 }
 
 - (void)toggle { if (self.recording) [self stopRec]; else [self startRec]; }
 
+// Dump the on-screen view tree to a text file and offer to share it.
+- (void)logDump {
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"ZalovR view dump — %@", [NSDate date].description];
+    [s appendFormat:@"\nDetected call class: %@\n", self.foundClass ?: @"(none)"];
+    for (UIWindow *w in [self appWindows]) {
+        [s appendFormat:@"\n=== WINDOW %@ (hidden=%d) ===\n",
+         [ZalovrClassNameOf(w) stringByAppendingString:[NSString stringWithFormat:@" lvl=%ld", (long)w.windowLevel]],
+         (int)w.isHidden];
+        [self dumpView:[self dumpRootOf:w] into:s depth:0];
+    }
+    NSString *d = [NSHomeDirectory() stringByAppendingPathComponent:@"ZalovR"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSURL *url = [NSURL fileURLWithPath:[d stringByAppendingPathComponent:@"ZalovR_viewdump.txt"]];
+    @try { [s writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:NULL]; }
+    @catch (NSException *e) {}
+    [self presentShareForURL:url];
+}
+
+- (UIView *)dumpRootOf:(UIWindow *)w { return w.rootViewController.view ?: w; }
+
+- (void)dumpView:(UIView *)v into:(NSMutableString *)s depth:(int)depth {
+    if (!v || depth > 6) return;
+    for (UIView *c in v.subviews) {
+        NSString *n = ZalovrClassNameOf(c);
+        if (n.length == 0) continue;
+        [s appendFormat:@"%@  %@  frame=%@\n", [@" " stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0],
+         n, NSStringFromCGRect(c.frame)];
+        [self dumpView:c into:s depth:depth + 1];
+    }
+}
+
 #pragma mark - record
 
 - (void)startRec {
     if (self.recording) return;
-    UIView *win = self.captureTarget ?: [self bestWindow].rootViewController.view;
-    if (!win) win = [self bestWindow];
-    if ([win isKindOfClass:UIWindow.class]) self.captureTarget = (UIWindow *)win;
-    else self.captureTarget = win.window;
-    UIView *rec = self.captureTarget;
+    UIView *rec = self.captureTarget ?: [self bestWindow].rootViewController.view;
     if (!rec) return;
+    self.captureTarget = rec;
 
     int W = (int)(rec.bounds.size.width), H = (int)(rec.bounds.size.height);
     W = (W / 2) * 2; H = (H / 2) * 2; if (W < 320) W = 320; if (H < 320) H = 320;
