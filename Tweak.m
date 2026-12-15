@@ -148,7 +148,7 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
         (id)AVVideoWidthKey: @((int)W),
         (id)AVVideoHeightKey: @((int)H),
         (id)AVVideoCodecKey: @"avc1",
-        (id)AVVideoExpectedSourceFrameRateKey: @kVideoFps,
+        (id)AVVideoExpectedSourceFrameRateKey: @(kVideoFps),
         (id)AVVideoAverageBitRateKey: @12000000,
         (id)AVVideoMaxKeyFrameInterval: @2,
     };
