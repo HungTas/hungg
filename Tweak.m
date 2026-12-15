@@ -128,14 +128,14 @@ static NSString *ZalovrClassNameOf(UIView *v) {
 
     // LOG button window: next to REC, bottom-left. Dumps the view tree.
     self.logWin = [self makeOverlayAt:[self logButtonFrame]];
-    UIButton *lb = [UIButton buttonWithType:UIButtonTypeSystem];
-    lb.layer.cornerRadius = 18; lb.backgroundColor = [UIColor systemBlueColor];
-    lb.alpha = 0.9; [lb addTarget:self action:@selector(logDump) forControlEvents:UIControlEventTouchUpInside];
-    lb.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
-    [lb setTitle:@"LOG" forState:UIControlStateNormal];
-    self.logButton = lb;
-    [self.logWin.rootViewController.view addSubview:lb];
-    self.logWin.interactive = @[lb];
+    UIButton *lbtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    lbtn.layer.cornerRadius = 18; lbtn.backgroundColor = [UIColor systemBlueColor];
+    lbtn.alpha = 0.9; [lbtn addTarget:self action:@selector(logDump) forControlEvents:UIControlEventTouchUpInside];
+    lbtn.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
+    [lbtn setTitle:@"LOG" forState:UIControlStateNormal];
+    self.logButton = lbtn;
+    [self.logWin.rootViewController.view addSubview:lbtn];
+    self.logWin.interactive = @[lbtn];
     [self positionLogButton];
 
     // Badge window: top-left corner.
