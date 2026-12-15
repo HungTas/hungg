@@ -1,6 +1,5 @@
 // ZalovR — manual video-call recorder (runs alongside ZolaRK, no shared code)
 // Plain dylib + ObjC runtime. No CydiaSubstrate/ElleKit/Theos.
-// Inject into the sideloaded IPA exactly like ZolaRK's dylib.
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -60,13 +59,12 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
     });
 }
 
-#pragma mark - detect the video-call screen
-
 - (NSArray<UIWindow *> *)allWindows {
     NSMutableArray *out = [NSMutableArray array];
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in [(UIWindowScene *)scene windows]) if (![out containsObject:w]) [out addObject:w];
+        for (UIWindow *w in [(UIWindowScene *)scene windows])
+            if (![out containsObject:w]) [out addObject:w];
     }
     return out;
 }
@@ -85,17 +83,12 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
 - (void)scanForCall {
     UIView *foundRoot = nil;
     for (UIWindow *win in [self allWindows]) {
-        if (win.rootView && [self treeHasCall:win.rootView]) { foundRoot = win.rootView; self.hudWindow = win; break; }
+        UIView *root = win.rootViewController.view;
+        if (root && [self treeHasCall:root]) { foundRoot = root; self.hudWindow = win; break; }
     }
-    if (foundRoot) {
-        self.captureView = foundRoot;
-        [self showHUD];
-    } else {
-        [self hideHUD];
-    }
+    if (foundRoot) { self.captureView = foundRoot; [self showHUD]; }
+    else { [self hideHUD]; }
 }
-
-#pragma mark - HUD (the floating REC button)
 
 - (void)showHUD {
     UIWindow *win = self.hudWindow;
@@ -111,9 +104,11 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
         self.badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
         self.badge.layer.cornerRadius = 10;
     }
-    self.recButton.frame = CGRectMake(win.bounds.size.width - 60, win.bounds.size.height - 180, 56, 56);
+    CGFloat maxX = win.bounds.origin.x + win.bounds.size.width;
+    CGFloat maxY = win.bounds.origin.y + win.bounds.size.height;
+    self.recButton.frame = CGRectMake(maxX - 60, maxY - 180, 56, 56);
     [win addSubview:self.recButton];
-    self.badge.frame = CGRectMake(12, win.bounds.maxY - 48, 150, 20);
+    self.badge.frame = CGRectMake(12, maxY - 48, 150, 20);
     [win addSubview:self.badge];
     [self refreshButton];
 }
@@ -137,14 +132,11 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
 
 - (void)toggle { if (self.recording) [self stopRec]; else [self startRec]; }
 
-#pragma mark - record
-
 - (void)startRec {
     if (self.recording) return;
     UIView *root = self.captureView;
     if (!root) return;
     self.captureView = root;
-
     int W = (int)(root.bounds.size.width), H = (int)(root.bounds.size.height);
     W = (W / 2) * 2; H = (H / 2) * 2; if (W < 320) W = 320; if (H < 320) H = 320;
 
@@ -153,14 +145,15 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
     if (!self.writer) return;
 
     NSDictionary *vs = @{
-        (id)kCMAVVideoWidthKey: @((int)W),
-        (id)kCMAVVideoHeightKey: @((int)H),
-        (id)kCMAVVideoExpectedSourceFrameRateKey: @kVideoFps,
-        (id)kCMAVVideoAverageBitRateKey: @12000000,
-        (id)kCMAVVideoMaxKeyFrameInterval: @2,
+        (id)AVVideoWidthKey: @((int)W),
+        (id)AVVideoHeightKey: @((int)H),
+        (id)AVVideoCodecKey: @"avc1",
+        (id)AVVideoExpectedSourceFrameRateKey: @kVideoFps,
+        (id)AVVideoAverageBitRateKey: @12000000,
+        (id)AVVideoMaxKeyFrameInterval: @2,
     };
     self.videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vs];
-    self.videoInput.expectsMediaDataInRealtime = YES;
+    self.videoInput.expectsMediaDataInRealTime = YES;
     self.videoAdaptor = [AVAssetWriterInputPixelBufferAdaptor
                          assetWriterInputPixelBufferAdaptorWithAssetWriterInput:self.videoInput
                          sourcePixelBufferAttributes:@{
@@ -174,10 +167,9 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
         (id)AVFormatIDKey: @((int)kAudioFormatMPEG4AAC),
         (id)AVSampleRateKey: @44100,
         (id)AVNumberOfChannelsKey: @1,
-        (id)AVEncoderAudioBitRateKey: @96000,
     };
     self.audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aus];
-    self.audioInput.expectsMediaDataInRealtime = YES;
+    self.audioInput.expectsMediaDataInRealTime = YES;
     [self.writer addInput:self.audioInput];
 
     dispatch_async(self.writerQueue, ^{
@@ -204,7 +196,6 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
                 mode:AVAudioSessionModeMeasurement
              options:AVAudioSessionCategoryOptionMixWithOthers error:NULL];
     [sess setActive:YES error:NULL];
-
     self.cap = [[AVCaptureSession alloc] init];
     [self.cap beginConfiguration];
     [self.cap setSessionPreset:AVCaptureSessionPresetLow];
@@ -249,9 +240,10 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
     int64_t ts = self.frameIndex++;
     CVPixelBufferRef keep = pb;
     dispatch_async(self.writerQueue, ^{
-        if (self.videoAdaptor && [self.videoAdaptor hasRoomForMoreVideoSamples])
+        if (keep) {
             [self.videoAdaptor appendPixelBuffer:keep withPresentationTime:CMTimeMake(ts, kVideoFps)];
-        CVPixelBufferRelease(keep);
+            CVPixelBufferRelease(keep);
+        }
     });
 }
 
