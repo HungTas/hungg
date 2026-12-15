@@ -1,0 +1,17 @@
+name: macOS Runner
+on:
+  push:
+  workflow_dispatch: # Cho phép nhấn nút chạy thủ công bất cứ lúc nào
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Kiểm tra hệ thống
+        run: |
+          sw_vers
+          uname -m
