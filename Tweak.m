@@ -150,7 +150,6 @@ static const char *kCallHints[] = { "videocall", "rtccall", "callview", "call" }
         (id)AVVideoCodecKey: @"avc1",
         (id)AVVideoExpectedSourceFrameRateKey: @(kVideoFps),
         (id)AVVideoAverageBitRateKey: @12000000,
-        (id)AVVideoMaxKeyFrameInterval: @2,
     };
     self.videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vs];
     self.videoInput.expectsMediaDataInRealTime = YES;
