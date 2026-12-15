@@ -1,14 +1,16 @@
 // ZalovR — manual video-call recorder (runs alongside ZolaRK, no shared code)
 //
-// Guaranteed-compile, crash-free revision.
-//  - Detects the call screen by walking each UIWindow (catches overlay UI
-//    such as ZaloCallView attached straight to the window), so the REC
-//    button shows DURING the call, not only when it ends.
-//  - Hints use real class names from the Zalo 26.12.01 binary.
-//  - The on-screen badge shows the detected class name for diagnosis.
-//  - Every render/record/stop step is guarded so a failure degrades
-//    instead of crashing.
-//  - Audio via microphone.
+// "Always-on button" revision:
+//  - A tiny REC button lives in a dedicated overlay window that is ALWAYS
+//    visible (no detection needed to press it). The overlay only grabs
+//    touches on the button; everything else passes through to Zalo, so all
+//    of Zalo's own call controls still work normally.
+//  - Press REC -> records the call screen (the window hosting the call view
+//    if detected, else the main window) + microphone. Press STOP -> finish.
+//  - A small badge in the top-left shows which call screen class was found
+//    (for diagnosis / confirming the match).
+//  - Screen via CALayer renderInContext -> AVAssetWriter (H.264 + AAC).
+//  - All render/record/stop steps guarded; a failure degrades, never crashes.
 //  - Plain dylib + ObjC runtime. No CydiaSubstrate/ElleKit/Theos.
 
 #import <UIKit/UIKit.h>
@@ -26,6 +28,24 @@ static const char *kCallHints[] = {
     "callview", "rtccall", "videochat", "call"
 };
 
+static NSString *ZalovrClassNameOf(UIView *v) {
+    return NSStringFromClass([v class]) ?: @"";
+}
+
+// Overlay window: intercepts touches only on the assigned interactive view
+// (the REC button), passes everything else through to the app underneath.
+@interface ZalovrOverlayWindow : UIWindow
+@property (nonatomic, strong) UIView *interactive;
+@end
+
+@implementation ZalovrOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.interactive && CGRectContainsPoint(self.interactive.frame, point))
+        return [self.interactive hitTest:point withEvent:event];
+    return nil;
+}
+@end
+
 @interface ZalovREngine : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) AVAssetWriter *writer;
 @property (nonatomic, strong) AVAssetWriterInput *videoInput;
@@ -36,17 +56,18 @@ static const char *kCallHints[] = {
 @property (nonatomic, strong) NSTimer *captureTimer;
 @property (nonatomic, strong) NSTimer *scanTimer;
 @property (nonatomic, strong) NSTimer *hudTimer;
-@property (nonatomic, weak)   UIView *captureView;
-@property (nonatomic, strong) UIWindow *hudWindow;
+@property (nonatomic, strong) ZalovrOverlayWindow *overlay;
 @property (nonatomic, strong) UIButton *recButton;
 @property (nonatomic, strong) UILabel *badge;
+@property (nonatomic, weak)   UIView *captureTarget;
+@property (nonatomic, weak)   UIView *foundCallView;
+@property (nonatomic, copy)   NSString *foundClass;
 @property (nonatomic, assign) BOOL recording;
 @property (nonatomic, assign) int64_t frameIndex;
 @property (nonatomic, strong) dispatch_queue_t writerQueue;
 @property (nonatomic, strong) dispatch_queue_t capQueue;
 @property (nonatomic, strong) NSURL *outURL;
 @property (nonatomic, strong) NSDate *startedAt;
-@property (nonatomic, copy)   NSString *detectedClass;
 @end
 
 @implementation ZalovREngine
@@ -68,27 +89,87 @@ static const char *kCallHints[] = {
 - (void)start {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        [self setupOverlay];
         self.scanTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
                               selector:@selector(scanForCall) userInfo:nil repeats:YES];
         [[NSRunLoop mainRunLoop] addTimer:self.scanTimer forMode:NSRunLoopCommonModes];
     });
 }
 
+#pragma mark - overlay window (always-visible REC button + badge)
+
+- (void)setupOverlay {
+    if (self.overlay) return;
+
+    UIWindowScene *scene = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
+
+    ZalovrOverlayWindow *w = scene
+        ? [ZalovrOverlayWindow windowWithScene:scene]
+        : [[ZalovrOverlayWindow alloc] init];
+    w.windowLevel = UIWindowLevelAlert;
+    w.backgroundColor = [UIColor clearColor];
+    w.isUserInteractionEnabled = YES;
+    w.hidden = NO;
+    w.rootViewController = [UIViewController new];
+    w.frame = (scene ? scene.screen : UIScreen.mainScreen).bounds;
+    w.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    w.interactive = nil;
+    self.overlay = w;
+
+    UIView *host = w.rootViewController.view;
+
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.layer.cornerRadius = 24; b.backgroundColor = [UIColor systemRedColor];
+    b.alpha = 0.9; [b addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    self.recButton = b;
+    [host addSubview:b];
+    w.interactive = b;
+
+    UILabel *lb = [UILabel new];
+    lb.numberOfLines = 3; lb.textAlignment = NSTextAlignmentLeft;
+    lb.textColor = [UIColor whiteColor];
+    lb.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
+    lb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    lb.layer.cornerRadius = 8; lb.layer.masksToBounds = YES;
+    self.badge = lb;
+    [host addSubview:lb];
+
+    [self layoutOverlay];
+}
+
+- (void)layoutOverlay {
+    if (!self.overlay || !self.recButton) return;
+    self.overlay.frame = (self.overlay.scene ? self.overlay.scene.screen : UIScreen.mainScreen).bounds;
+    CGRect s = self.overlay.bounds;
+    // REC button: bottom-left, away from Zalo's bottom control bar and right icons.
+    self.recButton.frame = CGRectMake(s.origin.x + 14,
+                                     s.origin.y + s.size.height - 150, 48, 48);
+    self.badge.frame = CGRectMake(s.origin.x + 10, s.origin.y + 44, 220, 46);
+}
+
 #pragma mark - detect the video-call screen
 
-- (NSArray<UIWindow *> *)allWindows {
+- (NSArray<UIWindow *> *)appWindows {
     NSMutableArray *out = [NSMutableArray array];
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in [(UIWindowScene *)scene windows])
-            if (![out containsObject:w]) [out addObject:w];
+            if (w != self.overlay && ![out containsObject:w]) [out addObject:w];
     }
     return out;
 }
 
+- (UIWindow *)bestWindow {
+    for (UIWindow *w in [self appWindows])
+        if (!w.isHidden && w.alpha > 0.05 && w.rootViewController) return w;
+    return [[self appWindows] firstObject];
+}
+
 - (UIView *)findCallViewIn:(UIView *)v {
     for (UIView *c in v.subviews) {
-        NSString *n = [NSStringFromClass([c class]) lowercaseString];
+        NSString *n = [ZalovrClassNameOf(c) lowercaseString];
         for (size_t i = 0; i < sizeof(kCallHints) / sizeof(kCallHints[0]); i++) {
             if ([n containsString:[NSString stringWithUTF8String:kCallHints[i]]]) return c;
         }
@@ -98,74 +179,59 @@ static const char *kCallHints[] = {
     return nil;
 }
 
-- (void)scanForCall {
-    if (self.recording) {
-        if (self.hudWindow) self.captureView = self.hudWindow;
-        return;
+- (void)collectSample:(NSMutableArray<NSString *> *)out from:(UIView *)v depth:(int)depth {
+    if (depth < 0 || out.count >= 3) return;
+    for (UIView *c in v.subviews) {
+        if (out.count >= 3) break;
+        NSString *n = ZalovrClassNameOf(c);
+        if (n.length > 0 && ![out containsObject:n]) [out addObject:n];
+        [self collectSample:out from:c depth:depth - 1];
     }
-    UIView *foundView = nil;
-    UIWindow *foundWindow = nil;
-    for (UIWindow *win in [self allWindows]) {
+}
+
+- (void)scanForCall {
+    [self layoutOverlay];
+
+    UIView *found = nil;
+    UIWindow *foundWin = nil;
+    for (UIWindow *win in [self appWindows]) {
         if (win.isHidden || win.alpha < 0.05) continue;
         UIView *m = [self findCallViewIn:win];
-        if (m) { foundView = m; foundWindow = win; break; }
+        if (m) { found = m; foundWin = win; break; }
     }
-    if (foundView && foundWindow) {
-        self.hudWindow = foundWindow;
-        self.detectedClass = NSStringFromClass([foundView class]);
-        self.captureView = foundWindow; // record the whole window incl. overlays
-        [self showHUD];
+
+    self.foundCallView = found;
+    self.foundClass = found ? ZalovrClassNameOf(found) : nil;
+
+    // Capture target: the window hosting the call view, else the main window.
+    UIWindow *target = foundWin ?: [self bestWindow];
+    self.captureTarget = target ? target.rootViewController.view : nil;
+
+    if (!self.recording) [self updateBadge];
+}
+
+- (void)updateBadge {
+    if (self.recording) return;
+    if (self.foundClass) {
+        self.badge.text = [NSString stringWithFormat:@"● CALL: %@\n[REC] start / stop", self.foundClass];
     } else {
-        [self hideHUD];
+        NSMutableArray *names = [NSMutableArray array];
+        [self collectSample:names from:[self bestWindow].rootViewController.view depth:1];
+        NSString *s = names.count ? [names componentsJoinedByString:@" / "] : @"(main)";
+        self.badge.text = [NSString stringWithFormat:@"top view: %@\n[REC] tap to record", s];
     }
-}
-
-#pragma mark - HUD
-
-- (void)showHUD {
-    UIWindow *win = self.hudWindow;
-    if (!win) return;
-    if (!self.recButton) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.layer.cornerRadius = 28; b.backgroundColor = [UIColor systemRedColor];
-        b.alpha = 0.92; [b addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-        self.recButton = b;
-        self.badge = [UILabel new];
-        self.badge.numberOfLines = 2; self.badge.textAlignment = NSTextAlignmentCenter;
-        self.badge.textColor = [UIColor whiteColor];
-        self.badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-        self.badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-        self.badge.layer.cornerRadius = 10;
-    }
-    CGFloat maxX = win.bounds.origin.x + win.bounds.size.width;
-    CGFloat maxY = win.bounds.origin.y + win.bounds.size.height;
-    self.recButton.frame = CGRectMake(maxX - 60, maxY - 180, 56, 56);
-    if (self.recButton.superview != win) [win addSubview:self.recButton];
-    self.badge.text = [NSString stringWithFormat:@"REC\n%@", self.detectedClass ?: @"?"];
-    self.badge.frame = CGRectMake(12, 60, 190, 40);
-    if (self.badge.superview != win) [win addSubview:self.badge];
-    [self refreshButton];
-}
-
-- (void)hideHUD {
-    [self.recButton removeFromSuperview];
-    [self.badge removeFromSuperview];
-    self.captureView = nil; self.hudWindow = nil; self.detectedClass = nil;
 }
 
 - (void)refreshButton {
     if (!self.recButton) return;
-    self.recButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    self.recButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
     [self.recButton setTitle:self.recording ? @"STOP" : @"REC" forState:UIControlStateNormal];
 }
 
 - (void)onHudTick {
-    if (!self.recording || !self.startedAt) {
-        self.badge.text = [NSString stringWithFormat:@"REC\n%@", self.detectedClass ?: @""];
-        return;
-    }
+    if (!self.recording || !self.startedAt) { [self updateBadge]; return; }
     int sec = (int)-[self.startedAt timeIntervalSinceNow];
-    self.badge.text = [NSString stringWithFormat:@"● %02d:%02d\n%@", sec / 60, sec % 60, self.detectedClass ?: @""];
+    self.badge.text = [NSString stringWithFormat:@"●●● %02d:%02d\n%@", sec / 60, sec % 60, self.foundClass ?: @"main"];
 }
 
 - (void)toggle { if (self.recording) [self stopRec]; else [self startRec]; }
@@ -174,11 +240,14 @@ static const char *kCallHints[] = {
 
 - (void)startRec {
     if (self.recording) return;
-    UIView *root = self.captureView;
-    if (!root) return;
-    self.captureView = root;
+    UIView *win = self.captureTarget ?: [self bestWindow].rootViewController.view;
+    if (!win) win = [self bestWindow];
+    if ([win isKindOfClass:UIWindow.class]) self.captureTarget = (UIWindow *)win;
+    else self.captureTarget = win.window;
+    UIView *rec = self.captureTarget;
+    if (!rec) return;
 
-    int W = (int)(root.bounds.size.width), H = (int)(root.bounds.size.height);
+    int W = (int)(rec.bounds.size.width), H = (int)(rec.bounds.size.height);
     W = (W / 2) * 2; H = (H / 2) * 2; if (W < 320) W = 320; if (H < 320) H = 320;
 
     self.outURL = [self outputURL];
@@ -264,7 +333,7 @@ static const char *kCallHints[] = {
 }
 
 - (void)onTick {
-    UIView *v = self.captureView;
+    UIView *v = self.captureTarget;
     CALayer *layer = v ? v.layer : nil;
     if (!v || !layer || !self.recording || layer.bounds.size.width < 1) return;
     int W = (int)(v.bounds.size.width), H = (int)(v.bounds.size.height);
@@ -281,13 +350,11 @@ static const char *kCallHints[] = {
     CGColorSpaceRelease(cs);
     if (ctx) {
         CGContextClearRect(ctx, CGRectMake(0, 0, W, H));
-        self.recButton.alpha = 0; self.badge.alpha = 0;
         @try {
             CGContextSaveGState(ctx);
             [layer renderInContext:ctx];
             CGContextRestoreGState(ctx);
         } @catch (NSException *e) {}
-        self.recButton.alpha = 1; self.badge.alpha = 1;
         CGContextRelease(ctx);
     }
     CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -353,8 +420,7 @@ static const char *kCallHints[] = {
 }
 
 - (void)presentShareForURL:(NSURL *)url {
-    UIViewController *root = nil;
-    for (UIWindow *w in [self allWindows]) { if (w.rootViewController) { root = w.rootViewController; break; } }
+    UIViewController *root = [self bestWindow].rootViewController;
     if (!root) return;
     @try {
         UIActivityViewController *ac = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
